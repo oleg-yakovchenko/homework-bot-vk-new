@@ -46,9 +46,9 @@ def check_tokens():
     required = ['PRACTICUM_TOKEN', 'VK_TOKEN', 'VK_USER_ID']
     missing = [name for name in required if not globals().get(name)]
     if missing:
+        missing_str = ', '.join(missing)
         logger.critical(
-            'Отсутствуют обязательные переменные окружения: '
-            + ', '.join(missing)
+            f'Отсутствуют обязательные переменные окружения: {missing_str}'
         )
         return False
     return True
@@ -63,7 +63,7 @@ def send_message(vk, message):
             random_id=vk_api.utils.get_random_id()
         )
         logger.debug(f'Бот отправил сообщение: "{message}"')
-    except vk_api.exceptions.ApiError as error:
+    except Exception as error:
         logger.error(f'Сбой при отправке сообщения в VK: {error}')
 
 
@@ -153,8 +153,8 @@ def main():
             logger.error(message)
 
             if message not in sent_errors:
-                send_message(vk, message)
                 sent_errors.add(message)
+                send_message(vk, message)
 
         time.sleep(RETRY_PERIOD)
 
