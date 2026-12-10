@@ -41,21 +41,37 @@ handler.setFormatter(formatter)
 logger.addHandler(handler)
 
 
+class TokenError(Exception):
+    """Не заданы обязательные переменные окружения."""
+
+
+class EndpointStatusError(Exception):
+    """API вернул статус-код, отличный от ожидаемого."""
+
+
+class ResponseFormatError(Exception):
+    """Ответ API не соответствует ожидаемому формату."""
+
+
 def check_tokens():
-    """Проверяет наличие всех обязательных переменных окружения."""
+    """Проверяет наличие обязательных переменных окружения."""
     required = ['PRACTICUM_TOKEN', 'VK_TOKEN', 'VK_USER_ID']
     missing = [name for name in required if not globals().get(name)]
     if missing:
         missing_str = ', '.join(missing)
-        logger.critical(
+        error_message = (
             f'Отсутствуют обязательные переменные окружения: {missing_str}'
         )
-        return False
-    return True
+        logger.critical(error_message)
+        raise TokenError(error_message)
 
 
 def send_message(vk, message):
-    """Отправляет сообщение в VK."""
+    """Отправляет сообщение в VK. True при успехе, False при сбое."""
+    logger.info(
+        f'Отправка сообщения в VK пользователю {VK_USER_ID}: '
+        f'"{message}"'
+    )
     try:
         vk.messages.send(
             user_id=VK_USER_ID,
@@ -63,30 +79,40 @@ def send_message(vk, message):
             random_id=vk_api.utils.get_random_id()
         )
         logger.debug(f'Бот отправил сообщение: "{message}"')
-    except Exception as error:
+        return True
+    except (vk_api.exceptions.ApiError, requests.RequestException) as error:
         logger.error(f'Сбой при отправке сообщения в VK: {error}')
+        return False
 
 
 def get_api_answer(timestamp):
     """Делает запрос к API Практикум.Домашка."""
-    params = {'from_date': timestamp}
+    request_data = {
+        'url': ENDPOINT,
+        'headers': HEADERS,
+        'params': {'from_date': timestamp},
+        'timeout': 30,
+    }
+    logger.info(
+        'Начинаем запрос к API: url={url}, '
+        'headers={headers}, params={params}'.format(**request_data)
+    )
     try:
-        response = requests.get(
-            ENDPOINT, headers=HEADERS, params=params, timeout=30
-        )
+        response = requests.get(**request_data)
     except requests.RequestException as error:
         raise ConnectionError(f'Ошибка при запросе к API: {error}')
 
     if response.status_code != HTTPStatus.OK:
-        raise ValueError(
-            f'Эндпоинт {ENDPOINT} недоступен. '
-            f'Код ответа API: {response.status_code}'
+        raise EndpointStatusError(
+            f'API вернул статус-код {response.status_code}, '
+            f'отличный от ожидаемого 200, при запросе к {ENDPOINT}. '
+            f'Тело ответа: {response.text}'
         )
 
     try:
         return response.json()
     except ValueError as error:
-        raise ValueError(f'Ответ API не является JSON: {error}')
+        raise ResponseFormatError(f'Ответ API не является JSON: {error}')
 
 
 def check_response(response):
@@ -95,18 +121,22 @@ def check_response(response):
         raise TypeError('Ответ API — не словарь')
     if 'homeworks' not in response:
         raise KeyError('В ответе API отсутствует ключ "homeworks"')
-    if 'current_date' not in response:
-        raise KeyError('В ответе API отсутствует ключ "current_date"')
+
+    if 'current_date' in response:
+        logger.info(f'current_date из ответа API: {response["current_date"]}')
+    else:
+        logger.info('В ответе API отсутствует ключ "current_date"')
 
     homeworks = response['homeworks']
     if not isinstance(homeworks, list):
         raise TypeError('Ключ "homeworks" содержит не список')
-
     return homeworks
 
 
 def parse_status(homework):
     """Извлекает статус домашней работы и формирует текст сообщения."""
+    if not isinstance(homework, dict):
+        raise TypeError('Элемент списка домашних работ — не словарь')
     if 'homework_name' not in homework:
         raise KeyError('В домашней работе отсутствует ключ "homework_name"')
     if 'status' not in homework:
@@ -122,10 +152,19 @@ def parse_status(homework):
     return f'Изменился статус проверки работы "{homework_name}". {verdict}'
 
 
+def send_homeworks(vk, homeworks):
+    """Отправляет уведомления по списку работ. True — если все ушли."""
+    all_sent = True
+    for homework in homeworks:
+        message = parse_status(homework)
+        if not send_message(vk, message):
+            all_sent = False
+    return all_sent
+
+
 def main():
     """Основная логика работы бота."""
-    if not check_tokens():
-        return
+    check_tokens()
 
     # Создаем сессию для бота
     vk_session = vk_api.VkApi(token=VK_TOKEN)
@@ -140,24 +179,41 @@ def main():
             homeworks = check_response(response)
 
             if homeworks:
-                for homework in homeworks:
-                    message = parse_status(homework)
-                    send_message(vk, message)
+                all_sent = send_homeworks(vk, homeworks)
             else:
                 logger.debug('Новых статусов домашних работ нет.')
+                all_sent = True
 
-            timestamp = response.get('current_date', timestamp)
-
+            if all_sent:
+                timestamp = response.get('current_date', timestamp)
+                sent_errors.clear()
         except Exception as error:
             message = f'Сбой в работе программы: {error}'
             logger.error(message)
 
             if message not in sent_errors:
                 sent_errors.add(message)
-                send_message(vk, message)
-
-        time.sleep(RETRY_PERIOD)
+                try:
+                    send_message(vk, message)
+                except Exception as send_error:
+                    logger.error(
+                        f'Не удалось уведомить об ошибке: {send_error}'
+                    )
+        finally:
+            time.sleep(RETRY_PERIOD)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        logger.info('Бот остановлен пользователем')
+        sys.exit(0)
+    except TokenError as error:
+        logger.critical(f'Бот остановлен: {error}')
+        sys.exit(1)
+    except Exception as error:
+        logger.critical(
+            f'Бот остановлен из-за необработанной ошибки: {error}'
+        )
+        sys.exit(1)
